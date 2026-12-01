@@ -66,6 +66,12 @@ var startCmd = &cobra.Command{
 	Short: "Ativar um bloco de bloqueio",
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
+		// A ativação escreve no arquivo de hosts, no firewall e nas políticas de
+		// navegador — todos exigem privilégios administrativos.
+		if err := requireElevation(); err != nil {
+			return err
+		}
+
 		// Extraímos o nome do bloco do primeiro argumento.
 		// O Cobra já garantiu que temos exatamente 1 argumento (ExactArgs(1)).
 		nomeBLoco := args[0]
@@ -115,9 +121,10 @@ var startCmd = &cobra.Command{
 			return fmt.Errorf("bloco '%s' já está ativo", nomeBLoco)
 		}
 
-		// --- Passo 4: Ativar o bloco no banco de dados ---
-		// Se --lock não foi passado, lockChars fica como 0 (sem trava).
-		// Se --lock foi passado, usamos o valor de --lock-chars (padrão 300).
+		// --- Step 4: Activate the block in the database ---
+		// Without --lock, the block has no friction to deactivate. With --lock we
+		// store the challenge length; ActivateBlock clamps it up to the documented
+		// minimum so an empty challenge can never become an instant unlock.
 		lockChars := 0
 		if usarTrava {
 			lockChars = charsDesbloqueio
@@ -145,26 +152,25 @@ var startCmd = &cobra.Command{
 		// Cada camada é um mecanismo diferente de bloqueio que funciona
 		// independentemente dos outros. Juntas, tornam muito difícil burlar.
 
-		// Camada 1: /etc/hosts — redireciona domínios para 0.0.0.0 (IP inválido).
+		// Camada 1: arquivo de hosts — redireciona domínios para 0.0.0.0.
 		// É a primeira linha de defesa e afeta TODOS os programas do sistema.
 		if err := blocker.ApplyHosts(dominios); err != nil {
-			return fmt.Errorf("erro ao aplicar bloqueio no /etc/hosts: %w", err)
+			return fmt.Errorf("erro ao aplicar bloqueio no arquivo de hosts: %w", err)
 		}
 
-		// Camada 2: iptables (firewall) — bloqueia pacotes de rede para os IPs dos sites.
+		// Camada 2: firewall — bloqueia pacotes de rede para os IPs dos sites.
 		// Funciona mesmo se o usuário encontrar o IP real e tentar acessar diretamente.
 		if err := blocker.ApplyFirewall(dominios); err != nil {
 			return fmt.Errorf("erro ao aplicar bloqueio no firewall: %w", err)
 		}
 
-		// Camada 3: Políticas de navegador — bloqueia diretamente no Firefox/Chrome/Chromium.
+		// Camada 3: Políticas de navegador — bloqueia diretamente no navegador.
 		// O navegador mostra uma página "Bloqueado pela política da organização".
 		if err := blocker.ApplyBrowserPolicies(dominios); err != nil {
 			return fmt.Errorf("erro ao aplicar políticas de navegador: %w", err)
 		}
 
 		// Camada 4: Matar processos — encerra apps bloqueados que estejam rodando.
-		// Usa SIGKILL (sinal 9) para garantir que o processo morra imediatamente.
 		if len(apps) > 0 {
 			blocker.KillBlocked(apps)
 		}
@@ -201,6 +207,11 @@ var stopCmd = &cobra.Command{
 	Short: "Desativar um bloco de bloqueio",
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
+		// Desativar remove as camadas do sistema — exige privilégios.
+		if err := requireElevation(); err != nil {
+			return err
+		}
+
 		nomeBLoco := args[0]
 
 		// --- Passo 1: Abrir o banco de dados ---
@@ -278,6 +289,11 @@ var unlockCmd = &cobra.Command{
 	Short: "Desbloquear um bloco travado via desafio de digitação",
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
+		// Desbloquear desativa o bloco e remove as camadas — exige privilégios.
+		if err := requireElevation(); err != nil {
+			return err
+		}
+
 		nomeBLoco := args[0]
 
 		// --- Passo 1: Abrir o banco de dados ---
@@ -501,7 +517,7 @@ func reaplicarOuRemoverCamadas(database *db.DB) error {
 		// consistência. É mais seguro que tentar remover domínios individualmente.
 
 		if err := blocker.ApplyHosts(dominios); err != nil {
-			return fmt.Errorf("erro ao reaplicar bloqueio no /etc/hosts: %w", err)
+			return fmt.Errorf("erro ao reaplicar bloqueio no arquivo de hosts: %w", err)
 		}
 
 		if err := blocker.ApplyFirewall(dominios); err != nil {
@@ -521,7 +537,7 @@ func reaplicarOuRemoverCamadas(database *db.DB) error {
 		// O sistema volta ao estado "limpo" — sem bloqueios.
 
 		if err := blocker.RemoveHosts(); err != nil {
-			return fmt.Errorf("erro ao remover bloqueio do /etc/hosts: %w", err)
+			return fmt.Errorf("erro ao remover bloqueio do arquivo de hosts: %w", err)
 		}
 
 		if err := blocker.RemoveFirewall(); err != nil {

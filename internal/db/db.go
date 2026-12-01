@@ -7,6 +7,7 @@ package db
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -14,12 +15,40 @@ import (
 	// que não vamos chamar funções desse pacote diretamente — ele se registra
 	// sozinho como driver SQL quando é importado. É um padrão comum em Go.
 	_ "modernc.org/sqlite"
+
+	"github.com/brunodcdo/open-turkey/internal/lock"
 )
 
+// ErrBlockLocked is returned whenever a mutation is rejected because the block
+// is active and locked.
+//
+// Callers can compare against it with errors.Is to tell a lock rejection apart
+// from a real failure. The guard lives in this package on purpose: the CLI, the
+// GUI and any future command all mutate blocks through these methods, so the
+// invariant "a locked block cannot be edited" is enforced in one place instead of
+// once per caller.
+//
+// Why this matters: a locked block that can still be edited is not locked. If the
+// user could run "block remove-site" until the block is empty, the CLI would then
+// deactivate it as "active but empty" — unblocking everything without ever
+// completing the typing challenge.
+var ErrBlockLocked = errors.New("block is locked")
+
+// errBlockLocked builds the user-facing rejection for a locked block.
+//
+// The message is kept action-oriented (it names the one command that actually
+// lifts the lock) and always wraps ErrBlockLocked so callers can branch on it.
+func errBlockLocked(blockName string) error {
+	return fmt.Errorf(
+		"block '%s' is active and locked, so its sites and apps cannot be changed; "+
+			"run 'open-turkey unlock %s' to complete the typing challenge first: %w",
+		blockName, blockName, ErrBlockLocked)
+}
+
 // DefaultDBPath é o caminho padrão onde o banco de dados será armazenado.
-// Usamos /var/lib/ porque é o diretório padrão no Linux para dados persistentes
-// de aplicações (seguindo o Filesystem Hierarchy Standard — FHS).
-const DefaultDBPath = "/var/lib/open-turkey/open-turkey.db"
+// O valor varia por sistema operacional e fica definido em path_linux.go /
+// path_windows.go — assim o resto do pacote (e o CLI) usa sempre a mesma
+// referência, sem espalhar caminhos absolutos pelo código.
 
 // --------------------------------------------------------------------------
 // Tipos (structs) — representam os dados que transitam entre o banco e o app
@@ -196,19 +225,29 @@ func (d *DB) CreateBlock(name string) error {
 	return nil
 }
 
-// AddSites adiciona uma lista de domínios a um bloco existente.
+// AddSites adds a list of domains to an existing block.
 //
-// Usamos uma transação (tx) para garantir que ou TODOS os domínios são
-// inseridos, ou NENHUM é. Isso evita estados inconsistentes — por exemplo,
-// se o terceiro domínio falhar, os dois primeiros são desfeitos (rollback).
+// A block that is active AND locked rejects the change: editing a locked block's
+// list is an indirect way of escaping the block, so it costs the same typing
+// challenge as "unlock" (see ensureEditable).
+//
+// We use a transaction (tx) so that either ALL domains are inserted or NONE is.
+// That avoids inconsistent state — if the third domain fails, the first two are
+// rolled back.
 func (d *DB) AddSites(blockName string, domains []string) error {
-	// Primeiro, buscamos o ID do bloco pelo nome.
+	// First, look up the block ID by name.
 	blockID, err := d.getBlockID(blockName)
 	if err != nil {
 		return err
 	}
 
-	// Iniciamos uma transação.
+	// Refuse the edit if the block is active and locked. Checked before the
+	// transaction so the rejection costs no writes.
+	if err := d.ensureEditable(blockName); err != nil {
+		return err
+	}
+
+	// Start a transaction.
 	tx, err := d.conn.Begin()
 	if err != nil {
 		return fmt.Errorf("erro ao iniciar transação: %w", err)
@@ -238,11 +277,15 @@ func (d *DB) AddSites(blockName string, domains []string) error {
 	return nil
 }
 
-// AddApps adiciona uma lista de nomes de processos a um bloco existente.
-// A lógica é idêntica à de AddSites — usamos transação pelo mesmo motivo.
+// AddApps adds a list of process names to an existing block.
+// The logic is identical to AddSites — same lock guard, same transaction.
 func (d *DB) AddApps(blockName string, processNames []string) error {
 	blockID, err := d.getBlockID(blockName)
 	if err != nil {
+		return err
+	}
+
+	if err := d.ensureEditable(blockName); err != nil {
 		return err
 	}
 
@@ -271,12 +314,19 @@ func (d *DB) AddApps(blockName string, processNames []string) error {
 	return nil
 }
 
-// RemoveSites remove uma lista de domínios de um bloco existente.
+// RemoveSites removes a list of domains from an existing block.
 //
-// A operação é idempotente: se um domínio não existir no bloco, ele é ignorado.
+// The operation is idempotent: a domain that is not in the block is reported.
+//
+// Locked active blocks reject the change — otherwise removing every domain would
+// empty the blocked list and unblock the user without a typing challenge.
 func (d *DB) RemoveSites(blockName string, domains []string) error {
 	blockID, err := d.getBlockID(blockName)
 	if err != nil {
+		return err
+	}
+
+	if err := d.ensureEditable(blockName); err != nil {
 		return err
 	}
 
@@ -313,12 +363,17 @@ func (d *DB) RemoveSites(blockName string, domains []string) error {
 	return nil
 }
 
-// RemoveApps remove uma lista de nomes de processos de um bloco existente.
+// RemoveApps removes a list of process names from an existing block.
 //
-// A operação é idempotente: se um processo não existir no bloco, ele é ignorado.
+// Same lock guard as RemoveSites, for the same reason: emptying a locked block is
+// an escape route.
 func (d *DB) RemoveApps(blockName string, processNames []string) error {
 	blockID, err := d.getBlockID(blockName)
 	if err != nil {
+		return err
+	}
+
+	if err := d.ensureEditable(blockName); err != nil {
 		return err
 	}
 
@@ -447,18 +502,29 @@ func (d *DB) GetBlock(name string) (*BlockDetail, error) {
 	return &detail, nil
 }
 
-// RemoveBlock apaga um bloco pelo nome.
-// Se o bloco estiver ativo, a remoção é impedida — o usuário precisa
-// desativar antes de remover. Isso evita remoção acidental enquanto
-// o bloqueio está em vigor.
+// RemoveBlock deletes a block by name.
+//
+// A block that is active cannot be removed at all: deleting the row would cascade
+// the active_blocks entry away and silently unblock the user. A locked block is
+// additionally reported with ErrBlockLocked so the caller can offer "unlock" as
+// the remedy instead of "stop".
 func (d *DB) RemoveBlock(name string) error {
-	// Verificamos se o bloco está ativo antes de tentar remover.
 	active, err := d.IsBlockActive(name)
 	if err != nil {
 		return err
 	}
 	if active {
-		return fmt.Errorf("não é possível remover o bloco '%s' porque ele está ativo. Desative-o primeiro", name)
+		locked, err := d.IsBlockLocked(name)
+		if err != nil {
+			return err
+		}
+		if locked {
+			return fmt.Errorf(
+				"block '%s' is active and locked, so it cannot be removed; "+
+					"run 'open-turkey unlock %s' to complete the typing challenge first (%w)",
+				name, name, ErrBlockLocked)
+		}
+		return errBlockStillActive(name)
 	}
 
 	result, err := d.conn.Exec("DELETE FROM blocks WHERE name = ?", name)
@@ -483,18 +549,22 @@ func (d *DB) RemoveBlock(name string) error {
 // Ativação e desativação de blocos
 // --------------------------------------------------------------------------
 
-// ActivateBlock marca um bloco como ativo. Isso faz com que os sites e apps
-// desse bloco passem a ser bloqueados pelo daemon.
+// ActivateBlock marks a block as active, which makes the daemon enforce its sites
+// and apps.
 //
-// Parâmetros:
-//   - locked: se true, o bloco não pode ser desativado facilmente.
-//   - lockChars: quantos caracteres aleatórios o usuário precisa digitar
-//     para desbloquear. Quanto mais caracteres, mais "atrito" para desativar.
+// Parameters:
+//   - locked: when true, the block cannot be deactivated without the typing
+//     challenge, and its site/app list can no longer be edited.
+//   - lockChars: how many random characters the challenge has. Anything below
+//     lock.MinLockChars is raised to that floor, because a locked block whose
+//     challenge is trivially short (or empty) is not locked in practice.
 func (d *DB) ActivateBlock(name string, locked bool, lockChars int) error {
 	blockID, err := d.getBlockID(name)
 	if err != nil {
 		return err
 	}
+
+	lockChars = lock.NormalizeLockChars(locked, lockChars)
 
 	_, err = d.conn.Exec(
 		"INSERT INTO active_blocks (block_id, locked, lock_chars) VALUES (?, ?, ?)",
@@ -511,8 +581,14 @@ func (d *DB) ActivateBlock(name string, locked bool, lockChars int) error {
 	return nil
 }
 
-// DeactivateBlock remove o bloco da tabela de blocos ativos.
-// Se o bloco não estiver ativo, retorna erro.
+// DeactivateBlock removes the block from the active table.
+//
+// THIS IS THE UNCONDITIONAL PRIMITIVE: it does not check the lock. It must only
+// be called on a path that has already satisfied the lock, i.e. after the typing
+// challenge in "unlock" (or for a block that was never locked, as in "stop").
+//
+// Callers that merely want "deactivate if the block ended up empty" must use
+// DeactivateBlockIfEmpty instead, which is lock-aware.
 func (d *DB) DeactivateBlock(name string) error {
 	blockID, err := d.getBlockID(name)
 	if err != nil {
@@ -533,6 +609,100 @@ func (d *DB) DeactivateBlock(name string) error {
 	}
 
 	return nil
+}
+
+// DeactivateBlockIfEmpty deactivates a block only when it no longer has any sites
+// or apps, and NEVER when that block is active and locked.
+//
+// This exists because "remove the last site" used to be an unconditional
+// deactivation: emptying a locked block removed every layer and unblocked the
+// user without a typing challenge. Removing the entries is already refused by
+// ensureEditable; this method closes the same hole one level down so the
+// invariant survives even if a future caller forgets the guard.
+//
+// A block that is not active is a no-op that returns (false, nil): there is
+// nothing to deactivate, and that is not an error — the caller only wants to know
+// whether the block ended up inactive.
+//
+// Returns whether the block was deactivated by this call.
+func (d *DB) DeactivateBlockIfEmpty(name string) (bool, error) {
+	active, err := d.IsBlockActive(name)
+	if err != nil {
+		return false, err
+	}
+	if !active {
+		return false, nil
+	}
+
+	empty, err := d.blockIsEmpty(name)
+	if err != nil {
+		return false, err
+	}
+	if !empty {
+		return false, nil
+	}
+
+	if err := d.ensureEditable(name); err != nil {
+		return false, err
+	}
+
+	if err := d.DeactivateBlock(name); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// ensureEditable rejects mutations on a block that is active AND locked.
+//
+// The check is "active and locked", not just "locked": a locked-but-inactive block
+// (impossible through the normal commands, but representable in the schema) must
+// stay editable, and editing an active block with no lock is explicitly allowed
+// and re-applies the layers immediately.
+func (d *DB) ensureEditable(name string) error {
+	locked, err := d.IsBlockLocked(name)
+	if err != nil {
+		return err
+	}
+	if locked {
+		return errBlockLocked(name)
+	}
+	return nil
+}
+
+// blockIsEmpty reports whether a block has neither sites nor apps.
+func (d *DB) blockIsEmpty(name string) (bool, error) {
+	var count int
+	err := d.conn.QueryRow(`
+		SELECT
+			(SELECT COUNT(*) FROM sites s JOIN blocks b ON b.id = s.block_id WHERE b.name = ?) +
+			(SELECT COUNT(*) FROM apps a JOIN blocks b ON b.id = a.block_id WHERE b.name = ?)
+	`, name, name).Scan(&count)
+	if err != nil {
+		return false, fmt.Errorf("erro ao contar sites e apps do bloco '%s': %w", name, err)
+	}
+	return count == 0, nil
+}
+
+// errBlockStillActive is the shared "block is active, cannot delete it" rejection.
+func errBlockStillActive(name string) error {
+	return fmt.Errorf("cannot remove block '%s' because it is active; run 'open-turkey stop %s' first", name, name)
+}
+
+// getSiteBlockName returns the name of the block a site row belongs to.
+func (d *DB) getSiteBlockName(siteID int) (string, error) {
+	var name string
+	err := d.conn.QueryRow(`
+		SELECT b.name FROM sites s
+		JOIN blocks b ON b.id = s.block_id
+		WHERE s.id = ?
+	`, siteID).Scan(&name)
+	if err == sql.ErrNoRows {
+		return "", fmt.Errorf("site %d not found", siteID)
+	}
+	if err != nil {
+		return "", fmt.Errorf("failed to look up the block of site %d: %w", siteID, err)
+	}
+	return name, nil
 }
 
 // IsBlockActive verifica se um bloco está ativo no momento.
@@ -707,10 +877,28 @@ func (d *DB) GetAllSitesRaw() ([]SiteRow, error) {
 	return sites, rows.Err()
 }
 
-// UpdateSiteDomain atualiza o domínio de um site pelo ID.
+// UpdateSiteDomain updates the domain of a site by ID.
+//
+// Guarded like every other list mutation: rewriting the domain of a site that
+// belongs to an active locked block is a way to unblock it without the typing
+// challenge (change "facebook.com" to something else and Facebook is reachable
+// again). The lookup goes through the site's block so the same invariant holds no
+// matter which caller reaches this function.
 func (d *DB) UpdateSiteDomain(id int, domain string) error {
-	_, err := d.conn.Exec("UPDATE sites SET domain = ? WHERE id = ?", domain, id)
-	return err
+	blockName, err := d.getSiteBlockName(id)
+	if err != nil {
+		return err
+	}
+
+	if err := d.ensureEditable(blockName); err != nil {
+		return err
+	}
+
+	_, err = d.conn.Exec("UPDATE sites SET domain = ? WHERE id = ?", domain, id)
+	if err != nil {
+		return fmt.Errorf("erro ao atualizar o domínio do site %d: %w", id, err)
+	}
+	return nil
 }
 
 // --------------------------------------------------------------------------

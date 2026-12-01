@@ -136,3 +136,62 @@ clean:
 	@echo ">> Limpando artefatos de compilacao..."
 	rm -f $(BINARY_NAME)
 	@echo ">> Limpeza concluida!"
+
+# =============================================================================
+# Alvos para Windows
+#
+# Estes alvos existem para quem tem `make` no Windows (Git Bash, MSYS2, WSL) e
+# quer um atalho. O caminho suportado e oficial e chamar os scripts PowerShell
+# diretamente — veja o README.
+#
+# O binario NAO e compilado com CGO porque o driver SQLite e Go puro
+# (modernc.org/sqlite), entao a compilacao cruzada funciona sem toolchain C.
+# =============================================================================
+
+WINDOWS_OUT = dist/open-turkey.exe
+
+# -------------------------------------------------------
+# windows: compila o binario para Windows (a partir de qualquer SO)
+#
+# Gera o manifesto (requireAdministrator) e as informacoes de versao com o
+# go-winres antes de compilar. Sem o .syso no diretorio do pacote main, o
+# binario nao pede elevacao ao UAC.
+# -------------------------------------------------------
+.PHONY: windows
+windows:
+	@echo ">> Gerando o manifesto do Windows..."
+	go-winres make --in cmd/open-turkey/winres/winres.json --out cmd/open-turkey/rsrc
+	@echo ">> Compilando o $(BINARY_NAME) para Windows..."
+	CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o $(WINDOWS_OUT) ./cmd/open-turkey
+	@echo ">> Gerado: $(WINDOWS_OUT)"
+
+# -------------------------------------------------------
+# windows-install: executa o instalador PowerShell (exige Administrador)
+# -------------------------------------------------------
+.PHONY: windows-install
+windows-install: windows
+	@echo ">> Executando o instalador do Windows..."
+	powershell -ExecutionPolicy Bypass -File install.ps1 -SkipBuild
+
+# -------------------------------------------------------
+# windows-uninstall: executa o desinstalador PowerShell (exige Administrador)
+# -------------------------------------------------------
+.PHONY: windows-uninstall
+windows-uninstall:
+	@echo ">> Executando o desinstalador do Windows..."
+	powershell -ExecutionPolicy Bypass -File uninstall.ps1
+
+# -------------------------------------------------------
+# test-windows / test-linux: verificam a compilacao e os testes de cada SO
+# -------------------------------------------------------
+.PHONY: test-windows
+test-windows:
+	@echo ">> Compilando e testando para Windows..."
+	CGO_ENABLED=0 GOOS=windows go build ./...
+	go test ./...
+
+.PHONY: test-linux
+test-linux:
+	@echo ">> Compilando e testando para Linux..."
+	CGO_ENABLED=0 GOOS=linux go build ./...
+	CGO_ENABLED=0 GOOS=linux go vet ./...

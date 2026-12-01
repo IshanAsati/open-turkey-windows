@@ -66,9 +66,16 @@ func openDB() (*db.DB, error) {
 // Ele não faz nada sozinho — serve apenas como agrupador.
 // Quando o usuário digita "open-turkey block" sem subcomando,
 // o Cobra exibe a ajuda automaticamente.
+//
+// O PersistentPreRunE vale para TODOS os subcomandos: o banco fica em um
+// diretório protegido (/var/lib no Linux, %ProgramData% no Windows), então
+// qualquer operação de escrita exige privilégios administrativos.
 var blockCmd = &cobra.Command{
 	Use:   "block",
 	Short: "Gerenciar blocos de sites e aplicativos",
+	PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
+		return requireElevation()
+	},
 }
 
 // --------------------------------------------------------------------------
@@ -116,6 +123,11 @@ var blockCreateCmd = &cobra.Command{
 
 // blockAddSiteCmd adiciona um ou mais domínios (sites) a um bloco existente.
 // O primeiro argumento é o nome do bloco, e os demais são os domínios.
+//
+// LOCK: a block that is active AND locked refuses the change. The guard lives in
+// the database (db.AddSites returns db.ErrBlockLocked) so every caller is covered,
+// not just this command. The error is printed verbatim and exits non-zero, so it is
+// never swallowed.
 //
 // Uso: open-turkey block add-site redes-sociais facebook.com instagram.com
 var blockAddSiteCmd = &cobra.Command{
@@ -200,19 +212,13 @@ var blockRemoveSiteCmd = &cobra.Command{
 			os.Exit(1)
 		}
 		if ativo {
-			// Se o bloco ficou vazio, desativamos para evitar um "ativo sem nada"
-			// (e para garantir que as camadas sejam removidas se não restar nada ativo).
-			detalhe, err := database.GetBlock(name)
-			if err != nil {
+			// If the block ended up empty, deactivate it so we never leave an
+			// "active but has nothing to block" block behind. DeactivateBlockIfEmpty
+			// refuses to do this for a locked block: emptying a locked block must
+			// not be a shortcut out of the lock.
+			if _, err := database.DeactivateBlockIfEmpty(name); err != nil {
 				fmt.Fprintf(os.Stderr, "Erro: %v\n", err)
 				os.Exit(1)
-			}
-
-			if len(detalhe.Sites) == 0 && len(detalhe.Apps) == 0 {
-				if err := database.DeactivateBlock(name); err != nil {
-					fmt.Fprintf(os.Stderr, "Erro: %v\n", err)
-					os.Exit(1)
-				}
 			}
 
 			if err := reaplicarOuRemoverCamadas(database); err != nil {
@@ -304,17 +310,11 @@ var blockRemoveAppCmd = &cobra.Command{
 			os.Exit(1)
 		}
 		if ativo {
-			detalhe, err := database.GetBlock(name)
-			if err != nil {
+			// Same reasoning as remove-site: an empty block is deactivated, but a
+			// locked block is never deactivated this way.
+			if _, err := database.DeactivateBlockIfEmpty(name); err != nil {
 				fmt.Fprintf(os.Stderr, "Erro: %v\n", err)
 				os.Exit(1)
-			}
-
-			if len(detalhe.Sites) == 0 && len(detalhe.Apps) == 0 {
-				if err := database.DeactivateBlock(name); err != nil {
-					fmt.Fprintf(os.Stderr, "Erro: %v\n", err)
-					os.Exit(1)
-				}
 			}
 
 			if err := reaplicarOuRemoverCamadas(database); err != nil {
@@ -459,6 +459,10 @@ var blockInfoCmd = &cobra.Command{
 // blockRemoveCmd remove um bloco pelo nome.
 // Se o bloco estiver ativo, a remoção é impedida pelo banco de dados —
 // o usuário precisa desativar o bloco antes de removê-lo.
+//
+// LOCK: if the block is active AND locked, the database reports db.ErrBlockLocked
+// and the message points at "unlock" instead of "stop". Deleting the row would
+// otherwise cascade the active_blocks entry away and silently unblock the user.
 //
 // Uso: open-turkey block remove redes-sociais
 var blockRemoveCmd = &cobra.Command{

@@ -1,30 +1,31 @@
-# Arquivo de unidade systemd para o Open Turkey
-# Este servico gerencia o daemon do bloqueador de produtividade
+# systemd unit file for Open Turkey.
+# This service manages the daemon of the productivity blocker.
 
 [Unit]
-# Descricao do servico exibida em comandos como 'systemctl status'
-Description=Open Turkey - Bloqueador de Produtividade
-# Link para a documentacao oficial do projeto
+# Service description shown by commands such as 'systemctl status'
+Description=Open Turkey - Productivity Blocker
+# Link to the project documentation
 Documentation=https://github.com/brunodcdo/open-turkey
-# Garante que o servico so inicia apos a rede estar disponivel
+# Only start once networking is available, because the firewall layer resolves
+# domains with DNS. Starting earlier would resolve nothing and apply no rules.
 After=network.target
 
 [Service]
-# Tipo 'simple': o processo principal e o proprio ExecStart
+# 'simple' means the process started by ExecStart is the main process
 Type=simple
-# Comando para iniciar o daemon do Open Turkey
-# Usa o binario real (open-turkey-bin), nao o wrapper script,
-# pois o systemd ja executa como root — nao precisa de sudo
+# Starts the real binary (open-turkey-bin), not the sudo wrapper script, because
+# systemd already runs this as root - no sudo is needed or available here.
 ExecStart=/usr/local/bin/open-turkey-bin daemon
-# Reinicia automaticamente o servico em caso de falha
+# Restart automatically when the process exits, for any reason. This is the
+# anti-tamper behaviour: killing the daemon only causes a short interruption.
 Restart=always
-# Aguarda 5 segundos antes de reiniciar o servico
+# Wait 5 seconds before restarting
 RestartSec=5
-# Redireciona a saida padrao para o journal do systemd
+# Send standard output to the systemd journal
 StandardOutput=journal
-# Redireciona a saida de erro para o journal do systemd
+# Send standard error to the systemd journal
 StandardError=journal
 
 [Install]
-# Inicia o servico automaticamente no modo multi-usuario (boot normal)
+# Start automatically at the normal multi-user boot target
 WantedBy=multi-user.target

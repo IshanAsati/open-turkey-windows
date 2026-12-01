@@ -1,32 +1,29 @@
-// Package main é o ponto de entrada do Open Turkey — um bloqueador de
-// produtividade para Linux via linha de comando (CLI).
+// Package main is the entry point of Open Turkey - a command-line productivity
+// blocker for Linux and Windows.
 //
-// Por que o main.go é tão enxuto?
-// ---------------------------------
-// Seguimos o princípio de separação de responsabilidades (separation of
-// concerns). O papel do main.go é exclusivamente inicializar a aplicação.
-// Toda a lógica de comandos, flags e execução fica dentro dos pacotes
-// internos (internal/), o que traz algumas vantagens:
+// WHY IS main.go SO SMALL?
 //
-//   - Testabilidade: pacotes internos podem ser testados de forma isolada,
-//     sem precisar executar o binário inteiro.
-//   - Organização: cada pacote cuida de uma única responsabilidade.
-//   - Encapsulamento: o diretório internal/ garante que outros módulos
-//     externos não importem nossa lógica interna por acidente.
+// Separation of concerns. The only job of main.go is to bootstrap the
+// application. All command, flag and execution logic lives in the internal/
+// packages, which brings a few advantages:
 //
-// A função main() apenas delega a execução para cli.Execute(), que é
-// responsável por configurar e rodar o comando raiz (root command) usando
-// o padrão Cobra.
+//   - Testability: internal packages can be tested in isolation, without
+//     running the whole binary.
+//   - Organisation: each package has a single responsibility.
+//   - Encapsulation: the internal/ directory prevents external modules from
+//     accidentally importing our internals.
+//
+// main() simply delegates to cli.Execute(), which configures and runs the root
+// command using the Cobra pattern.
 package main
 
 import (
 	"github.com/brunodcdo/open-turkey/internal/cli"
 )
 
-// main é o ponto de entrada da aplicação. Chamamos cli.Execute() que
-// inicializa o comando raiz do Cobra e processa os argumentos da linha
-// de comando. Se houver algum erro, o próprio Cobra cuida de exibir a
-// mensagem de erro e encerrar o processo com código de saída apropriado.
+// main is the application entry point. It calls cli.Execute(), which sets up
+// the Cobra root command and processes the command-line arguments. On error,
+// Execute() prints the message and exits with an appropriate status code.
 func main() {
 	cli.Execute()
 }

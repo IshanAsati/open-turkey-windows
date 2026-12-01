@@ -1,41 +1,35 @@
-// daemon.go — Comando para iniciar o daemon do Open Turkey.
+// daemon.go - command that starts the Open Turkey daemon.
 //
-// O QUE É UM DAEMON?
-// -------------------
-// Um daemon (pronuncia-se "dimon") é um programa que roda em segundo plano
-// no Linux, sem interação direta com o usuário. Pense nele como um "vigia"
-// que fica acordado o tempo todo, mesmo quando ninguém está olhando.
+// WHAT IS A DAEMON?
+// A daemon is a program that runs in the background with no direct user
+// interaction. Think of it as a guard that stays awake the whole time, even when
+// nobody is watching.
 //
-// Exemplos famosos de daemons no Linux:
-//   - sshd: daemon do SSH (permite conexões remotas)
-//   - nginx: daemon do servidor web
-//   - systemd: o "gerente" de todos os outros daemons
+// WHY DOES OPEN TURKEY NEED ONE?
+// Without a daemon the block would be trivial to escape. The user could:
+//   - edit the hosts file by hand to remove our entries
+//   - flush the firewall rules
+//   - delete the browser policy files
+//   - simply reboot to clear everything
 //
-// POR QUE O OPEN TURKEY PRECISA DE UM DAEMON?
-// --------------------------------------------
-// Sem um daemon, o bloqueio seria facilmente burlável. O usuário poderia:
-//   - Editar o /etc/hosts manualmente para remover nossos bloqueios
-//   - Limpar as regras do iptables com "iptables -F"
-//   - Deletar os arquivos de política dos navegadores
-//   - Simplesmente reiniciar o computador para limpar tudo
+// The daemon continuously checks all of those and re-applies the block when it
+// detects that someone (or a system update) removed it. It is the reason the
+// block survives an impulse.
 //
-// O daemon monitora continuamente todos esses pontos e reaplicar os bloqueios
-// se detectar que alguém (ou alguma atualização do sistema) os removeu.
-// É como um segurança que fica rondando 24h e tranca de novo qualquer
-// porta que alguém tente abrir.
+// HOW IS IT STARTED?
+// This command is normally NOT called by the user. On Linux it is started by
+// systemd through the unit file in /etc/systemd/system/, and on Windows by the
+// Service Control Manager.
 //
-// COMO EXECUTAR?
-// --------------
-// Este comando normalmente NÃO é chamado diretamente pelo usuário.
-// Ele é executado pelo systemd (o gerenciador de serviços do Linux)
-// através de um arquivo de unidade (unit file) em /etc/systemd/system/.
+// Manual use, for debugging:
 //
-// Exemplo de uso manual (para debug):
-//   sudo open-turkey daemon
+//	sudo open-turkey daemon           (Linux)
+//	open-turkey daemon                (Windows, elevated terminal)
 //
-// Uso via systemd (o jeito correto):
-//   sudo systemctl start open-turkey
-//   sudo systemctl enable open-turkey   # inicia automaticamente no boot
+// The correct way, via the service manager:
+//
+//	sudo systemctl start open-turkey  (Linux)
+//	Start-Service OpenTurkey          (Windows)
 package cli
 
 import (
@@ -43,35 +37,34 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// daemonCmd inicia o daemon do Open Turkey.
+// daemonCmd starts the Open Turkey daemon.
 //
-// O daemon roda em loop infinito, monitorando e reaplicando os bloqueios.
-// Ele só para quando recebe um sinal de encerramento (SIGTERM/SIGINT)
-// ou quando o processo é morto externamente.
-//
-// Toda a lógica do daemon fica no pacote "internal/daemon", mantendo
-// este arquivo enxuto. O papel deste comando é apenas servir de "ponte"
-// entre o Cobra (framework de CLI) e o pacote daemon.
+// It runs an infinite loop that enforces the blocking layers and only returns
+// when the process receives a stop request or is killed. All of the logic lives
+// in the "internal/daemon" package; this command is only a bridge between Cobra
+// and that package.
 var daemonCmd = &cobra.Command{
 	Use:   "daemon",
-	Short: "Iniciar o daemon do Open Turkey (use via systemd)",
+	Short: "Start the Open Turkey daemon (normally managed by the system service)",
 	RunE: func(cmd *cobra.Command, args []string) error {
-		// daemon.Run() inicia o loop principal do daemon.
-		// Esta chamada é BLOQUEANTE — ela só retorna quando o daemon
-		// é encerrado (por sinal ou erro fatal). Enquanto o daemon
-		// estiver rodando, a execução fica "presa" aqui dentro.
+		// On Windows the service already runs as LocalSystem, and on Linux as
+		// root. This check only fires on a manual run outside the service,
+		// which is exactly the debugging case where the layers need permission.
+		if err := requireElevation(); err != nil {
+			return err
+		}
+
+		// daemon.Run() starts the main loop. This call BLOCKS: it only returns
+		// when the daemon stops (signal, service stop request or fatal error).
 		return daemon.Run()
 	},
 }
 
-// init() registra o comando daemon como filho do rootCmd.
+// init registers the daemon command under rootCmd.
 //
-// Após este registro, o usuário pode executar:
-//   open-turkey daemon
+// After this, the user can run:
 //
-// O Go chama init() automaticamente quando o pacote é carregado.
-// Como todos os arquivos do pacote "cli" são carregados juntos,
-// cada arquivo pode ter seu próprio init() e todos serão executados.
+//	open-turkey daemon
 func init() {
 	rootCmd.AddCommand(daemonCmd)
 }

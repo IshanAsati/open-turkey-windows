@@ -1,3 +1,8 @@
+// Package blocker — testes de lógica pura de domínios e padrões.
+//
+// Estes testes não tocam o sistema de arquivos, o registry nem o firewall, por
+// isso rodam em qualquer sistema operacional: são a garantia de que a parte
+// compartilhada entre Linux e Windows continua correta nos dois.
 package blocker
 
 import (
